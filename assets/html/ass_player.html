@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover" />
+  <style>
+    html,body{margin:0;padding:0;background:#000;height:100%}
+    #wrap{position:relative;width:100%;height:100%;overflow:hidden}
+    #vid{width:100%;height:100%;display:block;background:#000}
+    canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <video id="vid" controls playsinline preload="metadata" crossorigin="anonymous"></video>
+  </div>
+
+  <script>
+    function post(data){
+      const m = JSON.stringify(data);
+      if (window.ReactNativeWebView?.postMessage) window.ReactNativeWebView.postMessage(m);
+      else if (window.parent && window.parent !== window) window.parent.postMessage(m, '*');
+    }
+    function loadScript(src){
+      return new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = src; s.crossOrigin = 'anonymous'; s.async = true;
+        s.onload = () => resolve(src);
+        s.onerror = () => reject(new Error('Failed to load ' + src));
+        document.head.appendChild(s);
+      });
+    }
+    const b64ToBuf = (b64) => {
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes.buffer;
+    };
+
+    let renderer = null;
+
+    async function buildBlobWorker(workerUrl){
+      const txt = await fetch(workerUrl, { mode: 'cors' }).then(r => {
+        if (!r.ok) throw new Error('worker fetch ' + r.status);
+        return r.text();
+      });
+      const blob = new Blob([txt], { type: 'text/javascript' });
+      const url = URL.createObjectURL(blob);
+      return { worker: new Worker(url), url };
+    }
+
+    async function bootRenderer(payload){
+      try{
+        const { videoUrl, assText, fontsBase64 = [], jassubUmdUrl, workerUrl, wasmUrl } = payload || {};
+        if (!jassubUmdUrl) throw new Error('No jassubUmdUrl in payload');
+
+        await loadScript(jassubUmdUrl);
+        if (!window.JASSUB) throw new Error('window.JASSUB undefined');
+
+        const { worker, url: blobUrl } = await buildBlobWorker(workerUrl);
+
+        const video = document.getElementById('vid');
+        video.src = videoUrl || '';
+        video.addEventListener('error', () => {
+          const code = video.error ? video.error.code : 'no-media-error';
+          post({ type:'VIDEO_ERROR', code, readyState: video.readyState, networkState: video.networkState, src: video.currentSrc });
+        });
+
+        const fonts = fontsBase64.map(b64ToBuf);
+        renderer = new window.JASSUB({
+          video,
+          subContent: assText,
+          fonts,
+          worker,
+          wasmUrl,
+        });
+
+        setTimeout(() => post({ type:'DEBUG', hasCanvas: !!document.querySelector('canvas') }), 600);
+        ['play','pause','seeking','seeked','timeupdate','loadedmetadata','canplay']
+          .forEach(ev => video.addEventListener(ev, () => post({ type:'VIDEO', event:ev, t:video.currentTime })));
+
+        try { new ResizeObserver(() => renderer && renderer.resize()).observe(document.getElementById('wrap')); } catch {}
+        window.addEventListener('beforeunload', () => { try { URL.revokeObjectURL(blobUrl); } catch {} });
+
+        post({ type:'READY' });
+      }catch(e){
+        post({ type:'ERROR', error:String(e) });
+      }
+    }
+
+    window.addEventListener('message', async (e) => {
+      try{
+        const msg = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
+        if (msg?.type === 'BOOT') await bootRenderer(msg.payload);
+        if (msg?.type === 'CONTROL'){
+          const { action, value } = msg.payload || {};
+          const v = document.getElementById('vid');
+          if (!v) return;
+          if (action==='play') v.play();
+          if (action==='pause') v.pause();
+          if (action==='seekTo'){
+            const rel = Math.abs(value||0) <= 60;
+            v.currentTime = rel ? Math.max(0, v.currentTime + (value||0)) : (value||0);
+          }
+          if (action==='toggleSubs'){
+            const c = document.querySelector('canvas');
+            if (c) c.style.display = c.style.display === 'none' ? 'block' : 'none';
+          }
+        }
+      }catch(err){ post({ type:'ERROR', error:String(err) }); }
+    });
+
+    post({ type:'BOOTSTRAP_READY' });
+  </script>
+</body>
+</html>
